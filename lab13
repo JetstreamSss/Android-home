@@ -1,0 +1,428 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
+
+void main() => runApp(const PhotoJournalApp());
+
+class PhotoJournalApp extends StatelessWidget {
+  const PhotoJournalApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Narxoz Photo Journal',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: Colors.indigo,
+      ),
+      home: const JournalPage(),
+    );
+  }
+}
+
+class DiaryEntry {
+  final String imagePath;
+  final String caption;
+  final double latitude;
+  final double longitude;
+  final double accuracy;
+  final DateTime timestamp;
+
+  DiaryEntry({
+    required this.imagePath,
+    required this.caption,
+    required this.latitude,
+    required this.longitude,
+    required this.accuracy,
+    required this.timestamp,
+  });
+}
+
+String formatTime(DateTime t) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${t.year}-${two(t.month)}-${two(t.day)} '
+      '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+}
+
+String formatCoords(double lat, double lng) {
+  final ns = lat >= 0 ? 'N' : 'S';
+  final ew = lng >= 0 ? 'E' : 'W';
+  return '${lat.abs().toStringAsFixed(4)}° $ns, '
+      '${lng.abs().toStringAsFixed(4)}° $ew';
+}
+
+class JournalPage extends StatefulWidget {
+  const JournalPage({super.key});
+
+  @override
+  State<JournalPage> createState() => _JournalPageState();
+}
+
+class _JournalPageState extends State<JournalPage> {
+  final ImagePicker _picker = ImagePicker();
+  final TextEditingController _captionController = TextEditingController();
+  final List<DiaryEntry> _entries = [];
+
+  File? _image;
+  Position? _position;
+  DateTime? _timestamp;
+  bool _loadingGps = false;
+
+  @override
+  void dispose() {
+    _captionController.dispose();
+    super.dispose();
+  }
+
+  void _snack(String message, {SnackBarAction? action}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message), action: action));
+  }
+
+  // ---------------- Task 2: media capture ----------------
+
+  Future<void> _showSourceSheet() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_camera),
+              title: const Text('Camera'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library),
+              title: const Text('Gallery'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source != null) await _pickImage(source);
+  }
+
+  Future<void> _pickImage(ImageSource source) async {
+    if (source == ImageSource.camera) {
+      // CAMERA is declared in the manifest, so Android requires the runtime
+      // grant before launching the camera.
+      final status = await Permission.camera.request();
+      if (!status.isGranted) {
+        if (status.isPermanentlyDenied) {
+          _snack(
+            'Camera permission permanently denied. Enable it in Settings.',
+            action: SnackBarAction(
+              label: 'SETTINGS',
+              onPressed: openAppSettings,
+            ),
+          );
+        } else {
+          _snack('Camera permission is required to take a photo.');
+        }
+        return;
+      }
+    }
+
+    try {
+      final XFile? picked = await _picker.pickImage(
+        source: source,
+        imageQuality: 80,
+        maxWidth: 1080,
+      );
+      if (picked == null) return; // user cancelled
+
+      setState(() {
+        _image = File(picked.path);
+        _timestamp = DateTime.now();
+      });
+
+      // Auto-fetch GPS after a fresh camera capture.
+      if (source == ImageSource.camera) {
+        await _fetchLocation();
+      }
+    } catch (e) {
+      _snack('Could not load image: $e');
+    }
+  }
+
+  // ---------------- Task 1 + 3: GPS ----------------
+
+  Future<void> _fetchLocation() async {
+    // Safety check: is the device GPS switched on?
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      _snack(
+        'Location services are disabled. Please enable GPS.',
+        action: SnackBarAction(
+          label: 'ENABLE',
+          onPressed: Geolocator.openLocationSettings,
+        ),
+      );
+      return;
+    }
+
+    // Runtime permission flow.
+    var permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+    if (permission == LocationPermission.denied) {
+      _snack('Location permission denied.');
+      return;
+    }
+    if (permission == LocationPermission.deniedForever) {
+      _snack(
+        'Location permission permanently denied. Enable it in Settings.',
+        action: SnackBarAction(
+          label: 'SETTINGS',
+          onPressed: Geolocator.openAppSettings,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _loadingGps = true);
+    try {
+      final pos = await Geolocator.getCurrentPosition(
+        // ignore: deprecated_member_use
+        desiredAccuracy: LocationAccuracy.high,
+        // ignore: deprecated_member_use
+        timeLimit: const Duration(seconds: 20),
+      );
+      if (!mounted) return;
+      setState(() {
+        _position = pos;
+        _timestamp ??= DateTime.now();
+      });
+    } catch (e) {
+      _snack('Could not get location: $e');
+    } finally {
+      if (mounted) setState(() => _loadingGps = false);
+    }
+  }
+
+  // ---------------- Task 4: diary ----------------
+
+  void _saveEntry() {
+    if (_image == null) {
+      _snack('Please take or pick a photo first.');
+      return;
+    }
+    if (_position == null) {
+      _snack('Please fetch the GPS location first.');
+      return;
+    }
+    final caption = _captionController.text.trim();
+    if (caption.isEmpty) {
+      _snack('Please enter a caption.');
+      return;
+    }
+
+    setState(() {
+      _entries.insert(
+        0,
+        DiaryEntry(
+          imagePath: _image!.path,
+          caption: caption,
+          latitude: _position!.latitude,
+          longitude: _position!.longitude,
+          accuracy: _position!.accuracy,
+          timestamp: _timestamp ?? DateTime.now(),
+        ),
+      );
+      _image = null;
+      _position = null;
+      _timestamp = null;
+      _captionController.clear();
+    });
+    _snack('Entry saved to diary.');
+  }
+
+  // ---------------- UI ----------------
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('📸 Narxoz Photo Journal'),
+        centerTitle: true,
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildPreview(scheme),
+              const SizedBox(height: 16),
+              _buildInfoCard(),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => _pickImage(ImageSource.camera),
+                      icon: const Icon(Icons.photo_camera),
+                      label: const Text('Take Photo'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => _pickImage(ImageSource.gallery),
+                      icon: const Icon(Icons.photo_library),
+                      label: const Text('Pick Gallery'),
+                    ),
+                  ),
+                ],
+              ),
+              TextButton.icon(
+                onPressed: _showSourceSheet,
+                icon: const Icon(Icons.more_horiz),
+                label: const Text('Choose source…'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _loadingGps ? null : _fetchLocation,
+                icon: const Icon(Icons.my_location),
+                label: const Text('Fetch Current GPS Location'),
+              ),
+              const Divider(height: 32),
+              TextField(
+                controller: _captionController,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: const InputDecoration(
+                  labelText: 'Caption',
+                  hintText: 'Campus Quad at Narxoz',
+                  prefixIcon: Icon(Icons.edit_note),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: _saveEntry,
+                icon: const Icon(Icons.save),
+                label: const Text('SAVE ENTRY TO DIARY'),
+              ),
+              const SizedBox(height: 24),
+              Text('📜 Diary Entries',
+                  style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 8),
+              _buildDiaryList(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPreview(ColorScheme scheme) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: Container(
+        height: 240,
+        color: scheme.surfaceContainerHighest,
+        child: _image == null
+            ? Center(
+                child: Icon(Icons.photo_camera,
+                    size: 72, color: scheme.onSurfaceVariant),
+              )
+            : Image.file(_image!, fit: BoxFit.cover),
+      ),
+    );
+  }
+
+  Widget _buildInfoCard() {
+    final pos = _position;
+    return Card(
+      elevation: 0,
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: _loadingGps
+            ? const Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(strokeWidth: 3),
+                  ),
+                  SizedBox(width: 12),
+                  Text('Acquiring GPS lock…'),
+                ],
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                      '📍 Latitude:  ${pos?.latitude.toStringAsFixed(6) ?? '—'}'),
+                  const SizedBox(height: 4),
+                  Text(
+                      '📍 Longitude: ${pos?.longitude.toStringAsFixed(6) ?? '—'}'),
+                  const SizedBox(height: 4),
+                  Text(
+                      '🎯 Accuracy:  ${pos != null ? '± ${pos.accuracy.toStringAsFixed(1)} m' : '—'}'),
+                  const SizedBox(height: 4),
+                  Text(
+                      '⏰ Timestamp: ${_timestamp != null ? formatTime(_timestamp!) : '—'}'),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildDiaryList() {
+    if (_entries.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Center(child: Text('No entries yet.')),
+      );
+    }
+    return ListView.separated(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      itemCount: _entries.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, i) {
+        final e = _entries[i];
+        return Card(
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.all(8),
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Image.file(
+                File(e.imagePath),
+                width: 64,
+                height: 64,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) =>
+                    const SizedBox(width: 64, height: 64, child: Icon(Icons.broken_image)),
+              ),
+            ),
+            title: Text(e.caption,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              '${formatCoords(e.latitude, e.longitude)}\n'
+              '${formatTime(e.timestamp)}  •  ± ${e.accuracy.toStringAsFixed(1)} m',
+            ),
+            isThreeLine: true,
+          ),
+        );
+      },
+    );
+  }
+}
